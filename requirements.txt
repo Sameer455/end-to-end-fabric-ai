@@ -1,0 +1,6 @@
+openai>=1.30.0
+requests>=2.31.0
+python-dotenv>=1.0.1
+pydantic>=2.7.0
+msal>=1.28.0
+pyodbc>=5.0.0

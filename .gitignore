@@ -1,0 +1,18 @@
+# secrets
+.env
+
+# generated artifacts
+/output/*
+!/output/.gitkeep
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# os/editor
+.DS_Store
+.vscode/
+.idea/
