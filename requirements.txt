@@ -4,3 +4,5 @@ python-dotenv>=1.0.1
 pydantic>=2.7.0
 msal>=1.28.0
 pyodbc>=5.0.0
+deltalake>=0.18.0
+pandas>=2.2.0

@@ -40,6 +40,9 @@ _AUTHORITY = f"https://login.microsoftonline.com/{tenant_id}"
 # Scope required for Microsoft Fabric REST API.
 _FABRIC_SCOPES = ["https://api.fabric.microsoft.com/.default"]
 
+# Scope required for OneLake / ADLS Gen2 storage access.
+_ONELAKE_SCOPES = ["https://storage.azure.com/.default"]
+
 
 def get_fabric_token() -> str:
     """Acquire a fresh OAuth2 access token for the Fabric API.
@@ -74,6 +77,43 @@ def get_fabric_token() -> str:
     error_description = result.get("error_description", "No description provided by MSAL.")
     raise RuntimeError(
         f"Failed to acquire Fabric token.\n"
+        f"  MSAL error        : {error}\n"
+        f"  MSAL description  : {error_description}"
+    )
+
+
+def get_onelake_token() -> str:
+    """Acquire a fresh OAuth2 access token for OneLake (ADLS Gen2).
+
+    OneLake authenticates using the Azure Storage scope, not the Fabric
+    REST API scope.  This token is suitable for use with the ``deltalake``
+    Python package's ``storage_options={"bearer_token": token}``.
+
+    Returns
+    -------
+    str
+        The raw access token string for Azure Storage / OneLake.
+
+    Raises
+    ------
+    RuntimeError
+        If MSAL reports any error during token acquisition.
+    """
+    app = msal.ConfidentialClientApplication(
+        client_id=client_id,
+        client_credential=client_secret,
+        authority=_AUTHORITY,
+    )
+
+    result: dict = app.acquire_token_for_client(scopes=_ONELAKE_SCOPES)
+
+    if "access_token" in result:
+        return result["access_token"]
+
+    error = result.get("error", "unknown_error")
+    error_description = result.get("error_description", "No description provided by MSAL.")
+    raise RuntimeError(
+        f"Failed to acquire OneLake token.\n"
         f"  MSAL error        : {error}\n"
         f"  MSAL description  : {error_description}"
     )
