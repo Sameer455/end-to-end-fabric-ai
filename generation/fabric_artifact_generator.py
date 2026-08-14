@@ -2,10 +2,13 @@
 fabric_artifact_generator.py
 ----------------------------
 Reads a validated ETL plan (JSON) and calls the LLM to generate a PySpark
-notebook (.py) with Fabric/Databricks-style cell markers.
+notebook (.py) in the native Microsoft Fabric notebook source format.
 
 Usage:
-    python generation/fabric_artifact_generator.py --plan output/etl_plan.json
+    python generation/fabric_artifact_generator.py \\
+        --plan output/etl_plan.json \\
+        --workspace-id <workspace-id> \\
+        --lakehouse-id <lakehouse-id>
 
 Environment variables (loaded from .env via python-dotenv):
     LLM_BASE_URL   - OpenAI-compatible API base URL
@@ -63,27 +66,38 @@ LLM_CODE_MODEL: str = os.environ["LLM_CODE_MODEL"]
 MAX_RETRIES = 3
 _OUTPUT_DIR = Path(__file__).parent.parent / "output"
 
+# Native Fabric cell/metadata markers
+_CELL_MARKER = "# CELL ********************"
+_META_MARKER = "# METADATA ********************"
+
 # ---------------------------------------------------------------------------
 # System prompt
 # ---------------------------------------------------------------------------
+# NOTE: The LLM is asked to return ONLY the cell body code blocks separated
+# by a simple "# ---CELL BREAK---" sentinel. All Fabric-specific wrappers
+# (the file header METADATA block and per-cell CELL/METADATA wrappers) are
+# injected by _wrap_in_fabric_format() below, so the LLM never has to format
+# them correctly — it just writes PySpark code.
 SYSTEM_PROMPT = textwrap.dedent("""\
     You are an expert PySpark / Microsoft Fabric notebook developer.
 
-    You will receive an ETL execution plan as JSON. Your job is to produce a
-    complete, runnable PySpark Python file using Fabric / Databricks notebook
-    conventions.
+    You will receive an ETL execution plan as JSON. Your job is to produce
+    ONLY the PySpark code bodies for each notebook cell.
 
-    FORMAT RULES:
-    1. Use  # COMMAND ----------  as cell separators (Fabric notebook format).
-    2. The first cell must contain only imports and setup comments.
-    3. Each subsequent cell performs one logical step.
-    4. Above every transformation cell, add a comment like:
-       # --- Plan step 1: filter  {"condition": "customer_id IS NOT NULL"} ---
-       so a human reviewer can trace each code block back to the JSON plan.
+    SEPARATOR RULES:
+    - Separate each logical cell with exactly this line (nothing else on it):
+        # ---CELL BREAK---
+    - Do NOT emit any other cell markers, Fabric headers, METADATA blocks,
+      or COMMAND markers — those are added by the build tool automatically.
+    - The first cell must contain only the import statements and any setup.
+    - Each subsequent cell performs one logical ETL step.
+    - Above every transformation cell, add a comment:
+        # --- Plan step N: <type>  <params_json> ---
+      so a human reviewer can trace each code block back to the JSON plan.
 
     CODE RULES:
-    1. Read the source table with:
-       df = spark.read.table("<source_table>")
+    1. Read the source table with (use the schema_name from plan.source):
+       df = spark.read.table("<source_schema>.<source_table>")
 
     2. Translate each transformation using EXACTLY these PySpark patterns:
 
@@ -108,22 +122,18 @@ SYSTEM_PROMPT = textwrap.dedent("""\
            df = df.withColumn("<col>", F.trim(F.col("<col>")))
 
        join:
-           right_df = spark.read.table("<right_table>")
+           right_df = spark.read.table("<right_schema>.<right_table>")
            df = df.join(right_df, on="<key>", how="<join_type>")
 
        aggregate:
            df = df.groupBy(*group_cols).agg(...)
 
        deduplicate:
-           IMPORTANT - do NOT use dropDuplicates(). Instead, implement with
-           Window functions so the ordering is explicit and visible:
+           IMPORTANT - do NOT use dropDuplicates(). Implement with Window
+           functions so the ordering is explicit and visible:
 
-           from pyspark.sql.window import Window
-
-           # If order_by is missing/unspecified, or if it references a column
-           # that is already in the partition columns (making it a no-op tiebreaker),
-           # you MUST use F.monotonically_increasing_id() to ensure deterministic ordering:
-           
+           # If order_by is missing/unspecified, or references a column already
+           # in partition columns (no-op tiebreaker), use monotonically_increasing_id():
            df = df.withColumn("_tiebreak_id", F.monotonically_increasing_id())
            window_spec = Window.partitionBy(*dedup_columns).orderBy(
                F.col("_tiebreak_id").desc()  # if keep == "last"
@@ -131,36 +141,140 @@ SYSTEM_PROMPT = textwrap.dedent("""\
            )
            df = df.withColumn("_row_num", F.row_number().over(window_spec))
            df = df.filter(F.col("_row_num") == 1).drop("_row_num", "_tiebreak_id")
-           
-           # If a valid order_by is specified that is NOT in the partition columns,
-           # order by that column directly as usual (and no need for _tiebreak_id).
 
-    3. Write the final DataFrame to the sink table.
-       You must prefix the table with the schema name provided in the plan (e.g. dbo).
+           # If a valid order_by IS specified that is NOT in partition columns,
+           # order by it directly (no _tiebreak_id needed).
+
+    3. Write the final DataFrame to the sink table (use schema_name from plan.sink):
        df.write.format("delta").mode("<write_mode>").saveAsTable("<sink_schema>.<sink_table>")
 
     4. Add a final cell that prints a success message with the row count:
        print(f"Pipeline complete. {df.count()} rows written to <sink_schema>.<sink_table>.")
 
     OUTPUT:
-    - Return ONLY the Python code. No markdown fences, no explanation text.
+    - Return ONLY the Python cell bodies separated by # ---CELL BREAK---
+    - No markdown fences, no explanation text, no METADATA/CELL wrappers.
     - The code must be immediately runnable in a Fabric Spark notebook.
     - Do not include any credentials, secrets, or connection strings.
 """)
 
+_CELL_BREAK = "# ---CELL BREAK---"
+
 
 # ---------------------------------------------------------------------------
-# Code extraction
+# Post-processing: wrap LLM output in native Fabric format
+# ---------------------------------------------------------------------------
+def _meta_block(data: dict) -> list[str]:
+    """
+    Serialise *data* in the real Fabric notebook META format:
+
+        # META {
+        # META   "key": "value",
+        # META   ...
+        # META }
+
+    Every line of the pretty-printed JSON gets a "# META " prefix so that
+    the opening "{" and closing "}" are each on their own paired lines.
+    """
+    raw_json = json.dumps(data, indent=2)
+    return [f"# META {line}" for line in raw_json.splitlines()]
+
+
+def _wrap_in_fabric_format(
+    cell_bodies: list[str],
+    workspace_id: str,
+    lakehouse_id: str,
+    lakehouse_name: str,
+) -> str:
+    """
+    Wraps raw cell body strings in the native Microsoft Fabric notebook .py
+    format as exported from the Fabric UI / Git integration:
+
+        # Fabric notebook source
+
+        # METADATA ********************
+        # META {
+        # META   "kernel_info": { "name": "synapse_pyspark" },
+        # META   "dependencies": { "lakehouse": { ... } }
+        # META }
+
+        # CELL ********************
+
+        <cell code>
+
+        # METADATA ********************
+        # META {
+        # META   "language": "python",
+        # META   "language_group": "synapse_pyspark"
+        # META }
+
+        (repeated for every cell)
+    """
+    lines: list[str] = []
+
+    # ── File header ──────────────────────────────────────────────────────────
+    lines.append("# Fabric notebook source")
+    lines.append("")
+    lines.append(_META_MARKER)
+
+    notebook_meta = {
+        "kernel_info": {
+            "name": "synapse_pyspark"
+        },
+        "dependencies": {
+            "lakehouse": {
+                "default_lakehouse": lakehouse_id,
+                "default_lakehouse_name": lakehouse_name,
+                "default_lakehouse_workspace_id": workspace_id,
+            }
+        }
+    }
+    lines.extend(_meta_block(notebook_meta))
+    lines.append("")
+
+    # ── Code cells ───────────────────────────────────────────────────────────
+    cell_meta = {
+        "language": "python",
+        "language_group": "synapse_pyspark",
+    }
+    cell_meta_lines = _meta_block(cell_meta)
+
+    for body in cell_bodies:
+        body = body.strip()
+        if not body:
+            continue
+
+        lines.append(_CELL_MARKER)
+        lines.append("")
+        lines.append(body)
+        lines.append("")
+        lines.append(_META_MARKER)
+        lines.extend(cell_meta_lines)
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Code extraction / splitting
 # ---------------------------------------------------------------------------
 def _extract_python(raw: str) -> str:
     """Strip markdown fences if the LLM wrapped the code in them."""
-    # ```python ... ``` or ``` ... ```
     match = re.search(r"```(?:python)?\s*\n(.*?)\n\s*```", raw, re.DOTALL)
     if match:
         return match.group(1).strip()
     return raw.strip()
 
 
+def _split_cells(code: str) -> list[str]:
+    """Split LLM output on # ---CELL BREAK--- into individual cell bodies."""
+    cells = re.split(r"\n?#\s*---CELL BREAK---\n?", code)
+    return [c.strip() for c in cells if c.strip()]
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
 def _validate_notebook(code: str) -> list[str]:
     """Basic sanity checks on the generated notebook code.
 
@@ -196,33 +310,48 @@ def _validate_notebook(code: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # LLM interaction
 # ---------------------------------------------------------------------------
-def generate_notebook(plan: dict[str, Any]) -> str | None:
+def generate_notebook(
+    plan: dict[str, Any],
+    workspace_id: str,
+    lakehouse_id: str,
+    lakehouse_name: str,
+) -> str | None:
     """Call the LLM to generate a PySpark notebook from the ETL plan.
 
-    Returns the code string on success, None on failure after MAX_RETRIES.
+    Returns the full Fabric-formatted .py string on success, None on failure.
     """
     client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
-    
-    # Ensure sink schema is provided in the plan; default to "dbo" and warn if missing
+
+    # ── Ensure source schema is set ──────────────────────────────────────────
+    source = plan.get("source", {})
+    if "schema" not in source and "schema_name" not in source:
+        log.warning("Source schema not specified in plan. Defaulting to 'dbo'.")
+        source["schema_name"] = "dbo"
+        plan["source"] = source
+    elif "schema" in source and "schema_name" not in source:
+        source["schema_name"] = source["schema"]
+        plan["source"] = source
+
+    # ── Ensure sink schema is set ────────────────────────────────────────────
     sink = plan.get("sink", {})
     if "schema" not in sink and "schema_name" not in sink:
         log.warning("Sink schema not specified in plan. Defaulting to 'dbo'.")
         sink["schema_name"] = "dbo"
         plan["sink"] = sink
     elif "schema" in sink and "schema_name" not in sink:
-        # Normalize to schema_name for the LLM prompt consistency
         sink["schema_name"] = sink["schema"]
         plan["sink"] = sink
 
     plan_json = json.dumps(plan, indent=2)
     user_prompt = textwrap.dedent(f"""\
-        Generate a PySpark Fabric notebook (.py) for this ETL execution plan:
+        Generate PySpark cell bodies for this ETL execution plan.
+        Separate cells with exactly one line containing: # ---CELL BREAK---
 
         ```json
         {plan_json}
         ```
 
-        Follow the system instructions exactly. Return ONLY Python code.
+        Follow the system instructions exactly. Return ONLY Python code with cell breaks.
     """)
 
     messages: list[dict[str, str]] = [
@@ -252,29 +381,43 @@ def generate_notebook(plan: dict[str, Any]) -> str | None:
         last_raw_output = raw
         log.info("  Received %d chars from LLM.", len(raw))
 
-        # -- Extract code ------------------------------------------------
-        code = _extract_python(raw)
+        # ── Extract raw code (strip markdown fences if present) ──────────────
+        raw_code = _extract_python(raw)
 
-        # -- Validate ----------------------------------------------------
-        errors = _validate_notebook(code)
-        if not errors:
-            log.info("  Notebook validated successfully.")
-            return code
+        # ── Validate the raw code before wrapping ────────────────────────────
+        errors = _validate_notebook(raw_code)
+        if errors:
+            error_msg = "\n".join(f"  - {e}" for e in errors)
+            log.warning("  Validation issues:\n%s", error_msg)
+            messages.append({"role": "assistant", "content": raw})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"The generated code has issues:\n{error_msg}\n\n"
+                        "Fix these and return ONLY the corrected Python code "
+                        "with # ---CELL BREAK--- separators. "
+                        "No markdown fences, no explanation."
+                    ),
+                }
+            )
+            continue
 
-        error_msg = "\n".join(f"  - {e}" for e in errors)
-        log.warning("  Validation issues:\n%s", error_msg)
+        log.info("  Notebook validated successfully.")
 
-        messages.append({"role": "assistant", "content": raw})
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    f"The generated code has issues:\n{error_msg}\n\n"
-                    "Fix these and return ONLY the corrected Python code. "
-                    "No markdown fences, no explanation."
-                ),
-            }
+        # ── Split into cells and wrap in Fabric format ───────────────────────
+        cells = _split_cells(raw_code)
+        if not cells:
+            log.warning("  No cells found after splitting on # ---CELL BREAK---")
+            if attempt == MAX_RETRIES:
+                return None
+            continue
+
+        log.info("  Split into %d cell(s).", len(cells))
+        notebook_content = _wrap_in_fabric_format(
+            cells, workspace_id, lakehouse_id, lakehouse_name
         )
+        return notebook_content
 
     # All retries exhausted
     _write_failure(last_raw_output)
@@ -324,19 +467,17 @@ def _print_import_instructions(plan: dict[str, Any]) -> None:
          - Paste the entire contents of:
            output/generated_notebook.py
 
-      4. Attach the notebook to the correct Lakehouse:
-         - In the left sidebar, click "Add Lakehouse"
-         - Select "{source.get("lakehouse", "<your lakehouse>")}"
-         - This makes spark.read.table() resolve to the right tables
+         NOTE: The Lakehouse binding is embedded in the notebook's own
+         METADATA header — you do NOT need to manually attach a Lakehouse.
 
-      5. Review the code cell-by-cell:
+      4. Review the code cell-by-cell:
          - Each cell has a comment tracing back to the ETL plan step
          - Pay special attention to any deduplicate steps (they drop rows)
 
-      6. Click "Run all" to execute the pipeline
+      5. Click "Run all" to execute the pipeline
 
-      Source table: {source.get("table", "?")}
-      Sink table:   {sink.get("table", "?")} ({sink.get("write_mode", "?")})
+      Source table: {source.get("schema_name", "dbo")}.{source.get("table", "?")}
+      Sink table:   {sink.get("schema_name", "dbo")}.{sink.get("table", "?")} ({sink.get("write_mode", "?")})
 
     ======================================================================
     """))
@@ -351,6 +492,21 @@ def main() -> None:
         required=True,
         help="Path to the validated ETL plan JSON (e.g. output/etl_plan.json)",
     )
+    parser.add_argument(
+        "--workspace-id",
+        default=os.environ.get("FABRIC_WORKSPACE_ID", ""),
+        help="Fabric workspace ID (used for Lakehouse binding in the notebook header)",
+    )
+    parser.add_argument(
+        "--lakehouse-id",
+        default=os.environ.get("FABRIC_LAKEHOUSE_ID", ""),
+        help="Fabric lakehouse ID (used for Lakehouse binding in the notebook header)",
+    )
+    parser.add_argument(
+        "--lakehouse-name",
+        default="",
+        help="Fabric lakehouse display name (optional; looked up if not provided)",
+    )
     args = parser.parse_args()
 
     plan_path = Path(args.plan)
@@ -360,11 +516,30 @@ def main() -> None:
 
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
 
-    log.info("=== Fabric Artifact Generator ===")
-    log.info("Plan:  %s", plan_path)
-    log.info("Model: %s @ %s", LLM_CODE_MODEL, LLM_BASE_URL)
+    workspace_id = args.workspace_id
+    lakehouse_id = args.lakehouse_id
+    lakehouse_name = args.lakehouse_name
 
-    code = generate_notebook(plan)
+    # Try to resolve the lakehouse name if not given
+    if lakehouse_id and not lakehouse_name:
+        try:
+            sys.path.insert(0, str(Path(__file__).parent.parent / "discovery"))
+            from lakehouse_manager import list_lakehouses
+            lakehouses = list_lakehouses(workspace_id)
+            match = next((lh for lh in lakehouses if lh["id"] == lakehouse_id), None)
+            lakehouse_name = match["name"] if match else plan.get("source", {}).get("lakehouse", "")
+        except Exception as e:
+            log.warning("Could not look up lakehouse name: %s. Using plan source name.", e)
+            lakehouse_name = plan.get("source", {}).get("lakehouse", "")
+
+    log.info("=== Fabric Artifact Generator ===")
+    log.info("Plan:         %s", plan_path)
+    log.info("Model:        %s @ %s", LLM_CODE_MODEL, LLM_BASE_URL)
+    log.info("Workspace ID: %s", workspace_id or "(not set)")
+    log.info("Lakehouse ID: %s", lakehouse_id or "(not set)")
+    log.info("Lakehouse:    %s", lakehouse_name or "(not set)")
+
+    code = generate_notebook(plan, workspace_id, lakehouse_id, lakehouse_name)
 
     if code is None:
         log.error(
@@ -376,8 +551,7 @@ def main() -> None:
 
     out_path = _write_success(code)
 
-    # Count cells
-    cell_count = code.count("# COMMAND ----------") + 1
+    cell_count = code.count(_CELL_MARKER)
     line_count = len(code.splitlines())
 
     print(f"\n[OK] Notebook generated successfully!")

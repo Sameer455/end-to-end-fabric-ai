@@ -90,6 +90,7 @@ ALLOWED_TRANSFORMATIONS = frozenset(
 class SourceModel(BaseModel):
     workspace: str = Field(..., description="Fabric workspace name")
     lakehouse: str = Field(..., description="Lakehouse name")
+    schema_name: str = Field(default="dbo", alias="schema", description="Source schema name, defaults to 'dbo'")
     table: str = Field(..., description="Source table name")
 
 

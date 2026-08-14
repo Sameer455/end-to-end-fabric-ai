@@ -19,13 +19,6 @@ def deploy_and_run_notebook(notebook_path: str, workspace_id: str, lakehouse_id:
         content = f.read()
 
     if notebook_path.endswith(".py"):
-        # Fabric requires a specific prologue for .py files
-        import uuid
-        trace_id = str(uuid.uuid4())
-        prologue = f"# Fabric notebook source\r\n traceId: {trace_id}\r\n"
-        if not content.startswith("# Fabric notebook source"):
-            content = prologue + content
-            
         content_to_upload = content
         target_path = "notebook-content.py"
     else:
@@ -47,12 +40,12 @@ def deploy_and_run_notebook(notebook_path: str, workspace_id: str, lakehouse_id:
     base_name = "".join(c if c.isalnum() else "_" for c in base_name).strip("_")
     notebook_name = f"{base_name}_{int(time.time())}"
     
-    # Create .platform metadata part to bind the Lakehouse
+    # Create .platform metadata part (basic item identity only — lakehouse
+    # binding lives inside the notebook's own METADATA header block)
     platform_json = {
         "metadata": {
             "type": "Notebook",
-            "displayName": notebook_name,
-            "defaultLakehouse": lakehouse_id
+            "displayName": notebook_name
         }
     }
     platform_b64 = base64.b64encode(json.dumps(platform_json).encode("utf-8")).decode("utf-8")

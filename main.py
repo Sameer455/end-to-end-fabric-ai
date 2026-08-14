@@ -162,24 +162,30 @@ def run_pipeline(
         sys.exit(1)
 
     # ── Step 7: Fabric Artifact Generator ─────────────────────────────────────
+    import os
+    import json
+    from dotenv import load_dotenv
+    load_dotenv(_PROJECT_ROOT / ".env")
+    workspace_id = os.environ.get("FABRIC_WORKSPACE_ID", "")
+    lakehouse_id = os.environ.get("FABRIC_LAKEHOUSE_ID", "")
+
+    gen_cmd = [_PY, _ARTIFACT_GEN, "--plan", _ETL_PLAN]
+    if workspace_id:
+        gen_cmd += ["--workspace-id", workspace_id]
+    if lakehouse_id:
+        gen_cmd += ["--lakehouse-id", lakehouse_id]
+
     _run_step(
         7,
         "FABRIC ARTIFACT GENERATOR",
         "Calling LLM to generate a PySpark Fabric notebook from the plan",
-        [_PY, _ARTIFACT_GEN, "--plan", _ETL_PLAN],
+        gen_cmd,
     )
     if not (_PROJECT_ROOT / _NOTEBOOK).is_file():
         print(f"\n  [FAIL] Artifact generator did not produce: {_NOTEBOOK}")
         sys.exit(1)
 
     # ── Step 8: Fabric Deployer ───────────────────────────────────────────────
-    import os
-    import json
-    from dotenv import load_dotenv
-    load_dotenv(_PROJECT_ROOT / ".env")
-    workspace_id = os.environ.get("FABRIC_WORKSPACE_ID")
-    lakehouse_id = os.environ.get("FABRIC_LAKEHOUSE_ID")
-    
     if not workspace_id or not lakehouse_id:
         print("\n  [WARN] FABRIC_WORKSPACE_ID or FABRIC_LAKEHOUSE_ID not set. Skipping Step 8 (Deployment).")
     else:
