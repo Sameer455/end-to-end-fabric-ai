@@ -120,18 +120,27 @@ SYSTEM_PROMPT = textwrap.dedent("""\
 
            from pyspark.sql.window import Window
 
+           # If order_by is missing/unspecified, or if it references a column
+           # that is already in the partition columns (making it a no-op tiebreaker),
+           # you MUST use F.monotonically_increasing_id() to ensure deterministic ordering:
+           
+           df = df.withColumn("_tiebreak_id", F.monotonically_increasing_id())
            window_spec = Window.partitionBy(*dedup_columns).orderBy(
-               F.col("<order_by>").desc()   # if keep == "last"
-               # or .asc()                  # if keep == "first"
+               F.col("_tiebreak_id").desc()  # if keep == "last"
+               # or .asc()                   # if keep == "first"
            )
            df = df.withColumn("_row_num", F.row_number().over(window_spec))
-           df = df.filter(F.col("_row_num") == 1).drop("_row_num")
+           df = df.filter(F.col("_row_num") == 1).drop("_row_num", "_tiebreak_id")
+           
+           # If a valid order_by is specified that is NOT in the partition columns,
+           # order by that column directly as usual (and no need for _tiebreak_id).
 
-    3. Write the final DataFrame to the sink table:
-       df.write.format("delta").mode("<write_mode>").saveAsTable("<sink_table>")
+    3. Write the final DataFrame to the sink table.
+       You must prefix the table with the schema name provided in the plan (e.g. dbo).
+       df.write.format("delta").mode("<write_mode>").saveAsTable("<sink_schema>.<sink_table>")
 
     4. Add a final cell that prints a success message with the row count:
-       print(f"Pipeline complete. {df.count()} rows written to <sink_table>.")
+       print(f"Pipeline complete. {df.count()} rows written to <sink_schema>.<sink_table>.")
 
     OUTPUT:
     - Return ONLY the Python code. No markdown fences, no explanation text.
@@ -193,6 +202,17 @@ def generate_notebook(plan: dict[str, Any]) -> str | None:
     Returns the code string on success, None on failure after MAX_RETRIES.
     """
     client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
+    
+    # Ensure sink schema is provided in the plan; default to "dbo" and warn if missing
+    sink = plan.get("sink", {})
+    if "schema" not in sink and "schema_name" not in sink:
+        log.warning("Sink schema not specified in plan. Defaulting to 'dbo'.")
+        sink["schema_name"] = "dbo"
+        plan["sink"] = sink
+    elif "schema" in sink and "schema_name" not in sink:
+        # Normalize to schema_name for the LLM prompt consistency
+        sink["schema_name"] = sink["schema"]
+        plan["sink"] = sink
 
     plan_json = json.dumps(plan, indent=2)
     user_prompt = textwrap.dedent(f"""\

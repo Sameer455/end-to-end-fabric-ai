@@ -245,20 +245,30 @@ def validate(
 
     # ── 1. Source table existence ────────────────────────────────────────
     source_table = plan.get("source", {}).get("table", "")
+    source_schema = plan.get("source", {}).get("schema", "")
+    
+    # Try exact match first
+    matched_table = source_table
     if source_table not in profile_tables:
-        report.issues.append(
-            Issue(
-                check="source_table_exists",
-                field="source.table",
-                reason=(
-                    f"Source table '{source_table}' not found in profile. "
-                    f"Available tables: {sorted(profile_tables.keys())}"
-                ),
-            )
-        )
+        # Try schema.table match
+        if source_schema and f"{source_schema}.{source_table}" in profile_tables:
+            matched_table = f"{source_schema}.{source_table}"
+        else:
+            # Fallback: check if ANY table ends with .source_table
+            matches = [t for t in profile_tables if t.endswith(f".{source_table}")]
+            if matches:
+                matched_table = matches[0]
+            else:
+                report.issues.append(
+                    Issue(
+                        check="source_table_exists",
+                        field="source.table",
+                        reason=f"Source table '{source_table}' not found in profile. Available tables: {list(profile_tables.keys())}"
+                    )
+                )
 
     # Determine the known columns for the source table
-    source_columns = set(profile_tables.get(source_table, []))
+    source_columns = set(profile_tables.get(matched_table, []))
 
     # ── Sink table — informational check (new tables are valid) ─────────
     # The sink table may not exist yet (it will be created). We only warn
@@ -279,10 +289,15 @@ def validate(
             )
         )
 
-    # ── 2. Transformation types ─────────────────────────────────────────
+    # ── 2 & 3. Check transformations and column schemas ─────────────────
     transformations = plan.get("transformations", [])
+    known_columns = set(source_columns)
+    
     for i, tx in enumerate(transformations):
         tx_type = tx.get("type", "")
+        tx_params = tx.get("params", {})
+        
+        # 2. Allowed transformations
         if tx_type not in ALLOWED_TRANSFORMATIONS:
             report.issues.append(
                 Issue(
@@ -295,29 +310,35 @@ def validate(
                 )
             )
 
-    # ── 3. Column references exist in source schema ─────────────────────
-    if source_columns:  # only if we could resolve the source table
-        for i, tx in enumerate(transformations):
-            params = tx.get("params", {})
-            ref_cols: list[str] = _extract_columns_from_params(params)
+        # Extract all column references
+        referenced_cols = _extract_columns_from_params(tx_params)
+        
+        # Track new columns created by renames
+        if tx_type == "rename_column" and "to" in tx_params:
+            known_columns.add(tx_params["to"])
+            # Remove "to" from references so we don't validate it against old schema
+            if tx_params["to"] in referenced_cols:
+                referenced_cols.remove(tx_params["to"])
+        
+        # If it's a filter, extract from condition
+        if tx_type == "filter":
+            cond = tx_params.get("condition", "")
+            # Basic cleanup: remove string literals in single or double quotes
+            cond_no_strings = re.sub(r"'[^']*'", "", cond)
+            cond_no_strings = re.sub(r'"[^"]*"', "", cond_no_strings)
+            cond_cols = _extract_columns_from_condition(cond_no_strings)
+            referenced_cols.extend(cond_cols)
 
-            # Also check inside "condition" strings
-            if "condition" in params and isinstance(params["condition"], str):
-                ref_cols.extend(_extract_columns_from_condition(params["condition"]))
-
-            for col in ref_cols:
-                if col not in source_columns:
-                    report.issues.append(
-                        Issue(
-                            check="column_exists_in_source",
-                            field=f"transformations[{i}].params",
-                            reason=(
-                                f"Column '{col}' referenced in {tx.get('type', '?')} "
-                                f"transformation does not exist in source table "
-                                f"'{source_table}'. Known columns: {sorted(source_columns)}"
-                            ),
-                        )
+        # Check references against known schema
+        for c in referenced_cols:
+            if c and c not in known_columns:
+                report.issues.append(
+                    Issue(
+                        check="column_exists_in_source",
+                        field=f"transformations[{i}].params",
+                        reason=f"Column '{c}' referenced in {tx_type} transformation does not exist in known schema. Known columns: {sorted(known_columns)}"
                     )
+                )
 
     # ── 4. No secrets or credentials ────────────────────────────────────
     plan_text = json.dumps(plan)

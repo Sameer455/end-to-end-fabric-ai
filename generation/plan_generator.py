@@ -94,6 +94,7 @@ class SourceModel(BaseModel):
 
 
 class SinkModel(BaseModel):
+    schema_name: str = Field(default="dbo", alias="schema", description="Target schema name, defaults to 'dbo'")
     table: str = Field(..., description="Destination table name")
     write_mode: Literal["overwrite", "append"] = Field(
         ..., description="Write mode: overwrite or append"

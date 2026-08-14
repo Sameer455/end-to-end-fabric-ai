@@ -33,10 +33,11 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 _PROJECT_ROOT = Path(__file__).parent
 
-_SCHEMA_SCANNER = "discovery/schema_scanner.py"
+_SCHEMA_SCANNER = "discovery/onelake_profiler.py"
 _PLAN_GENERATOR = "generation/plan_generator.py"
 _VALIDATOR = "validation/validator.py"
 _ARTIFACT_GEN = "generation/fabric_artifact_generator.py"
+_FABRIC_DEPLOYER = "generation/fabric_deployer.py"
 
 _PROFILE_LIVE = "output/source-profile.md"
 _PROFILE_SAMPLE = "output/sample_source_profile.md"
@@ -99,7 +100,6 @@ def run_pipeline(
     spec_path: str,
     *,
     use_sample: bool = False,
-    dry_run: bool = False,
 ) -> None:
     """Execute the full ETL pipeline."""
     print()
@@ -109,7 +109,6 @@ def run_pipeline(
     print("#")
     print(f"#   Spec:       {spec_path}")
     print(f"#   Sample:     {'yes (skipping schema scan)' if use_sample else 'no (live scan)'}")
-    print(f"#   Dry run:    {'yes (stop after validation)' if dry_run else 'no (full pipeline)'}")
     print("#")
     print("#" * 70)
 
@@ -162,19 +161,7 @@ def run_pipeline(
         print("  Fix the issues above, then re-run.")
         sys.exit(1)
 
-    # ── Dry run stop ────────────────────────────────────────────────────
-    if dry_run:
-        print()
-        print("=" * 70)
-        print("  DRY RUN COMPLETE")
-        print("  Validation passed. Stopping before artifact generation.")
-        print(f"  Plan is ready at: {_ETL_PLAN}")
-        print("  Remove --dry-run to generate the PySpark notebook.")
-        print("=" * 70)
-        print()
-        return
-
-    # ── Step 7: Fabric Artifact Generator ───────────────────────────────
+    # ── Step 7: Fabric Artifact Generator ─────────────────────────────────────
     _run_step(
         7,
         "FABRIC ARTIFACT GENERATOR",
@@ -185,19 +172,62 @@ def run_pipeline(
         print(f"\n  [FAIL] Artifact generator did not produce: {_NOTEBOOK}")
         sys.exit(1)
 
-    # ── Final summary ──────────────────────────────────────────────────
+    # ── Step 8: Fabric Deployer ───────────────────────────────────────────────
+    import os
+    import json
+    from dotenv import load_dotenv
+    load_dotenv(_PROJECT_ROOT / ".env")
+    workspace_id = os.environ.get("FABRIC_WORKSPACE_ID")
+    lakehouse_id = os.environ.get("FABRIC_LAKEHOUSE_ID")
+    
+    if not workspace_id or not lakehouse_id:
+        print("\n  [WARN] FABRIC_WORKSPACE_ID or FABRIC_LAKEHOUSE_ID not set. Skipping Step 8 (Deployment).")
+    else:
+        _run_step(
+            8,
+            "FABRIC DEPLOYER",
+            "Deploying the generated notebook to the Fabric workspace and triggering execution",
+            [_PY, _FABRIC_DEPLOYER, "--notebook", _NOTEBOOK, "--workspace-id", workspace_id, "--lakehouse-id", lakehouse_id],
+        )
+
+    # ── Final summary ─────────────────────────────────────────────────────────
     print()
     print("#" * 70)
     print("#")
-    print("#   PIPELINE COMPLETE")
+    print("#   PIPELINE COMPLETE - SUCCESS")
     print("#")
     print(f"#   Spec:      {spec_path}")
     print(f"#   Profile:   {profile_path}")
     print(f"#   Plan:      {_ETL_PLAN}")
     print(f"#   Notebook:  {_NOTEBOOK}")
-    print("#")
-    print("#   Next: Open the notebook in Fabric and run it manually.")
-    print("#         See the import instructions printed above.")
+    
+    # Try to fetch row count for final summary
+    try:
+        if workspace_id and lakehouse_id:
+            with open(_ETL_PLAN, "r") as f:
+                plan_json = json.load(f)
+            sink_schema = plan_json.get("sink", {}).get("schema", "dbo")
+            sink_table = plan_json.get("sink", {}).get("table")
+            
+            if sink_table:
+                sys.path.insert(0, str(_PROJECT_ROOT / "discovery"))
+                from onelake_reader import get_table_preview
+                # Fetch a tiny preview just to check it works
+                preview = get_table_preview(workspace_id, lakehouse_id, sink_table, sink_schema, n=1)
+                
+                # Fetch total row count properly if possible (or just note success)
+                # using deltalake directly since we know the path
+                from onelake_reader import _onelake_table_path, _storage_options
+                from fabric_auth import get_onelake_token
+                from deltalake import DeltaTable
+                path = _onelake_table_path(workspace_id, lakehouse_id, sink_table, sink_schema)
+                token = get_onelake_token()
+                dt = DeltaTable(path, storage_options=_storage_options(token))
+                row_count = dt.to_pyarrow_dataset().count_rows()
+                print(f"#   Sink Rows: {row_count} rows in {sink_schema}.{sink_table}")
+    except Exception as e:
+        print(f"#   Sink Rows: [Could not verify row count: {e}]")
+
     print("#")
     print("#" * 70)
     print()
@@ -227,11 +257,6 @@ Examples:
         action="store_true",
         help="Skip schema scanner, use output/sample_source_profile.md instead",
     )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Stop after validation — do not generate the PySpark notebook",
-    )
     args = parser.parse_args()
 
     if not Path(args.spec).is_file():
@@ -241,7 +266,6 @@ Examples:
     run_pipeline(
         args.spec,
         use_sample=args.use_sample,
-        dry_run=args.dry_run,
     )
 
 
