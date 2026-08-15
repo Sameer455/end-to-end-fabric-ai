@@ -13,6 +13,8 @@ Usage:
     python discovery/onelake_reader.py --table customers        # flat Lakehouse
     python discovery/onelake_reader.py --table customers --schema dbo  # schema-enabled
     python discovery/onelake_reader.py                          # auto-detect first table
+    python discovery/onelake_reader.py --profile-all            # profile every table in LAKEHOUSE_ID
+    python discovery/onelake_reader.py --profile-all --lakehouse-id <id>  # override lakehouse
 
 Environment variables (loaded from .env via python-dotenv):
     FABRIC_TENANT_ID        - Azure AD tenant ID
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from typing import Any
 
@@ -373,8 +376,209 @@ def get_table_preview(
 
 
 # ---------------------------------------------------------------------------
+# Profiling
+# ---------------------------------------------------------------------------
+
+def _normalize_type(dtype: Any) -> str:
+    """Reduce a deltalake DataType to a clean type label.
+
+    Primitives lose the ``PrimitiveType("...")`` wrapper (-> ``"string"``);
+    complex types collapse to a simplified label (``array<...>``, ``map<...>``,
+    ``struct``) instead of the raw repr.
+    """
+    try:
+        cls = type(dtype).__name__
+        if cls == "PrimitiveType":
+            return str(getattr(dtype, "type"))
+        if cls == "ArrayType":
+            return f"array<{_normalize_type(getattr(dtype, 'element_type'))}>"
+        if cls == "MapType":
+            key = _normalize_type(getattr(dtype, "key_type"))
+            val = _normalize_type(getattr(dtype, "value_type"))
+            return f"map<{key},{val}>"
+        if cls == "StructType":
+            return "struct"
+    except Exception:
+        pass
+
+    # Fallback: parse the repr string.
+    s = str(dtype)
+    m = re.match(r'PrimitiveType\("(.+?)"\)', s)
+    if m:
+        return m.group(1)
+    low = s.lower()
+    if low.startswith("array"):
+        return "array"
+    if low.startswith("map"):
+        return "map"
+    if low.startswith("struct"):
+        return "struct"
+    return s
+
+
+def profile_table(
+    workspace_id: str,
+    lakehouse_id: str,
+    schema_name: str | None,
+    table_name: str,
+) -> dict[str, Any]:
+    """Profile a single Delta table: schema, row count, and sampled null percentages.
+
+    Row count is derived from Delta log add-action statistics (no data scan).
+    Falls back to ``count_rows()`` on the pyarrow dataset (reads parquet footers
+    only) when those stats are absent.
+
+    Null percentages are computed on a 5 000-row pyarrow head sample — not a
+    full table scan — so large tables are safe to profile.
+
+    Parameters
+    ----------
+    workspace_id : str
+    lakehouse_id : str
+    schema_name : str or None
+    table_name : str
+
+    Returns
+    -------
+    dict with keys:
+        table_name   str
+        schema_name  str | None
+        row_count    int | None   (None when the count cannot be determined)
+        column_count int
+        columns      list[dict]   each entry has name / type / nullable / null_pct
+        error        str | None
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from deltalake import DeltaTable
+
+    path = _onelake_table_path(workspace_id, lakehouse_id, table_name, schema_name)
+    token = get_onelake_token()
+    opts = _storage_options(token)
+
+    result: dict[str, Any] = {
+        "table_name": table_name,
+        "schema_name": schema_name,
+        "row_count": None,
+        "column_count": 0,
+        "columns": [],
+        "error": None,
+    }
+
+    try:
+        dt = DeltaTable(path, storage_options=opts)
+
+        # ── Columns from Delta schema (authoritative, no data scan) ──────
+        delta_schema = dt.schema()
+        columns: list[dict[str, Any]] = [
+            {
+                "name": f.name,
+                "type": _normalize_type(f.type),
+                "nullable": f.nullable,
+                "null_pct": None,
+            }
+            for f in delta_schema.fields
+        ]
+        result["column_count"] = len(columns)
+
+        # ── Row count: sum num_records from Delta add-action stats ────────
+        # This reads only the Delta log JSON files, not any parquet data.
+        try:
+            add_actions = dt.get_add_actions(flatten=True)
+            nr_col = add_actions.column("num_records")
+            if nr_col.null_count < len(nr_col):  # at least some files have stats
+                total = pc.sum(nr_col).as_py()
+                result["row_count"] = int(total) if total is not None else None
+        except Exception:
+            pass
+
+        # Fallback: count_rows() reads parquet file footers, not row data
+        if result["row_count"] is None:
+            try:
+                result["row_count"] = dt.to_pyarrow_dataset().count_rows()
+            except Exception:
+                pass
+
+        # ── Null pct: head(5000) via pyarrow dataset (no full scan) ──────
+        try:
+            sample: pa.Table = dt.to_pyarrow_dataset().head(5_000)
+            n_rows = sample.num_rows
+            if n_rows > 0:
+                for col_dict in columns:
+                    arr = sample.column(col_dict["name"])
+                    col_dict["null_pct"] = round(arr.null_count / n_rows * 100, 2)
+        except Exception:
+            pass  # null_pct stays None — non-fatal
+
+        result["columns"] = columns
+
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+
+    return result
+
+
+def list_all_tables_with_preview(
+    workspace_id: str,
+    lakehouse_id: str,
+) -> list[dict[str, Any]]:
+    """Profile every table in a Lakehouse and return a UI-ready list.
+
+    Calls ``list_schemas_and_tables()`` then ``profile_table()`` for each
+    entry.  Each item in the returned list has the same dict shape as
+    ``profile_table()`` so callers can render it directly.
+
+    Kept independent of ``get_table_schema()`` — that function is the fast
+    single-table path used by the validator and should not be merged here.
+    """
+    tables = list_schemas_and_tables(workspace_id, lakehouse_id)
+    return [
+        profile_table(workspace_id, lakehouse_id, t["schema_name"], t["table_name"])
+        for t in tables
+    ]
+
+
+# ---------------------------------------------------------------------------
 # CLI / __main__
 # ---------------------------------------------------------------------------
+def _do_profile_all(workspace_id: str, lakehouse_id: str) -> None:
+    """Profile all tables and print a summary table, then exit."""
+    print(f"Profiling all tables in lakehouse {lakehouse_id} ...")
+    print()
+    profiles = list_all_tables_with_preview(workspace_id, lakehouse_id)
+
+    if not profiles:
+        print("No tables found.")
+        return
+
+    # Header
+    col_w = max(len(p["table_name"]) for p in profiles)
+    col_w = max(col_w, len("Table"))
+    print(f"  {'Table':<{col_w}}  {'Rows':>10}  {'Cols':>5}  Columns with nulls")
+    print(f"  {'-'*col_w}  {'-'*10}  {'-'*5}  {'-------------------'}")
+
+    for p in profiles:
+        schema_prefix = f"{p['schema_name']}." if p["schema_name"] else ""
+        display_name = f"{schema_prefix}{p['table_name']}"
+        row_count_str = str(p["row_count"]) if p["row_count"] is not None else "?"
+        col_count = p["column_count"]
+
+        if p["error"]:
+            null_cols_str = f"ERROR: {p['error']}"
+        else:
+            # Columns where null_pct is known and > 0
+            null_cols = [
+                f"{c['name']}({c['null_pct']:.1f}%)"
+                for c in p["columns"]
+                if c["null_pct"] is not None and c["null_pct"] > 0
+            ]
+            null_cols_str = ", ".join(null_cols) if null_cols else "none"
+
+        print(f"  {display_name:<{col_w}}  {row_count_str:>10}  {col_count:>5}  {null_cols_str}")
+
+    print()
+
+
 def _do_list() -> None:
     """List all schemas and tables in the Lakehouse, then exit."""
     print(f"Workspace: {WORKSPACE_ID}")
@@ -465,6 +669,8 @@ Examples:
   python discovery/onelake_reader.py --list
   python discovery/onelake_reader.py --table customers
   python discovery/onelake_reader.py --schema dbo --table customers --rows 5
+  python discovery/onelake_reader.py --profile-all
+  python discovery/onelake_reader.py --profile-all --lakehouse-id <id>
         """,
     )
     parser.add_argument(
@@ -472,6 +678,18 @@ Examples:
         action="store_true",
         dest="list_tables",
         help="List all schemas and tables in the Lakehouse (no read)",
+    )
+    parser.add_argument(
+        "--profile-all",
+        action="store_true",
+        dest="profile_all",
+        help="Profile every table: row count, column count, columns with nulls",
+    )
+    parser.add_argument(
+        "--lakehouse-id",
+        default=None,
+        dest="lakehouse_id",
+        help="Override FABRIC_LAKEHOUSE_ID env var for this run",
     )
     parser.add_argument(
         "--table",
@@ -491,6 +709,14 @@ Examples:
     )
     args = parser.parse_args()
 
+    # Resolve lakehouse ID: CLI flag overrides env var
+    effective_lakehouse_id = args.lakehouse_id or LAKEHOUSE_ID
+
+    # ── --profile-all mode ───────────────────────────────────────────────
+    if args.profile_all:
+        _do_profile_all(WORKSPACE_ID, effective_lakehouse_id)
+        return
+
     # ── --list mode ─────────────────────────────────────────────────────
     if args.list_tables:
         _do_list()
@@ -503,7 +729,7 @@ Examples:
     if not table_name:
         print("No --table specified. Discovering tables via Fabric REST API...\n")
         try:
-            tables = list_schemas_and_tables(WORKSPACE_ID, LAKEHOUSE_ID)
+            tables = list_schemas_and_tables(WORKSPACE_ID, effective_lakehouse_id)
         except RuntimeError as exc:
             print(f"Auto-discovery failed: {exc}")
             print("Use --list to see details, or specify --table explicitly.")
@@ -523,18 +749,18 @@ Examples:
 
     # ── Schema ──────────────────────────────────────────────────────────
     schema_label = f"{schema_name}." if schema_name else ""
-    path_display = _onelake_table_path(WORKSPACE_ID, LAKEHOUSE_ID, table_name, schema_name)
+    path_display = _onelake_table_path(WORKSPACE_ID, effective_lakehouse_id, table_name, schema_name)
 
     print(f"\n{'='*60}")
     print(f"  Table:     {schema_label}{table_name}")
     print(f"  Path:      {path_display}")
     print(f"  Workspace: {WORKSPACE_ID}")
-    print(f"  Lakehouse: {LAKEHOUSE_ID}")
+    print(f"  Lakehouse: {effective_lakehouse_id}")
     print(f"{'='*60}")
 
     print("\n--- Schema ---")
     try:
-        schema = get_table_schema(WORKSPACE_ID, LAKEHOUSE_ID, table_name, schema_name)
+        schema = get_table_schema(WORKSPACE_ID, effective_lakehouse_id, table_name, schema_name)
         print(f"{'Column':<30}  Type")
         print("-" * 50)
         for col in schema:
@@ -547,7 +773,7 @@ Examples:
     # ── Preview rows ────────────────────────────────────────────────────
     print(f"\n--- Preview (first {args.rows} rows) ---")
     try:
-        df = get_table_preview(WORKSPACE_ID, LAKEHOUSE_ID, table_name, schema_name, n=args.rows)
+        df = get_table_preview(WORKSPACE_ID, effective_lakehouse_id, table_name, schema_name, n=args.rows)
         print(df.to_string(index=False))
         print(f"\nRows shown: {len(df)}")
     except RuntimeError as exc:

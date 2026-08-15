@@ -180,7 +180,7 @@ def deploy_and_run_notebook(notebook_path: str, workspace_id: str, lakehouse_id:
             # --- Fallback verification: Check if sink table was actually created ---
             print("Verifying sink table output...")
             import re
-            sink_match = re.search(r'saveAsTable\("([^"]+)"\)', content)
+            sink_match = re.search(r'saveAsTable\(["\']([^"\']+)["\']\)', content)
             if not sink_match:
                 print("Job completed, but could not detect saveAsTable in notebook to verify sink.")
                 break

@@ -33,7 +33,13 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import (
+    OpenAI,
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    RateLimitError,
+)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -51,7 +57,10 @@ log = logging.getLogger(__name__)
 _env_path = os.path.join(os.path.dirname(__file__), "..", ".env")
 load_dotenv(dotenv_path=_env_path)
 
-_REQUIRED_ENV = ("LLM_BASE_URL", "LLM_API_KEY", "LLM_CODE_MODEL")
+_REQUIRED_ENV = (
+    "LLM_PRIMARY_BASE_URL", "LLM_PRIMARY_API_KEY", "LLM_PRIMARY_MODEL",
+    "LLM_FALLBACK_BASE_URL", "LLM_FALLBACK_API_KEY", "LLM_FALLBACK_MODEL",
+)
 _missing = [v for v in _REQUIRED_ENV if not os.getenv(v)]
 if _missing:
     raise EnvironmentError(
@@ -59,12 +68,93 @@ if _missing:
         "Add them to your .env file."
     )
 
-LLM_BASE_URL: str = os.environ["LLM_BASE_URL"]
-LLM_API_KEY: str = os.environ["LLM_API_KEY"]
-LLM_CODE_MODEL: str = os.environ["LLM_CODE_MODEL"]
+LLM_PRIMARY_BASE_URL: str = os.environ["LLM_PRIMARY_BASE_URL"]
+LLM_PRIMARY_API_KEY: str = os.environ["LLM_PRIMARY_API_KEY"]
+LLM_PRIMARY_MODEL: str = os.environ["LLM_PRIMARY_MODEL"]
+LLM_FALLBACK_BASE_URL: str = os.environ["LLM_FALLBACK_BASE_URL"]
+LLM_FALLBACK_API_KEY: str = os.environ["LLM_FALLBACK_API_KEY"]
+LLM_FALLBACK_MODEL: str = os.environ["LLM_FALLBACK_MODEL"]
 
+LLM_CODE_MODEL: str = LLM_PRIMARY_MODEL
 MAX_RETRIES = 3
+_RETRY_BACKOFFS = (1, 2, 4)
 _OUTPUT_DIR = Path(__file__).parent.parent / "output"
+
+# ---------------------------------------------------------------------------
+# LLM helpers
+# ---------------------------------------------------------------------------
+def _client(base_url: str, api_key: str) -> OpenAI:
+    return OpenAI(base_url=base_url, api_key=api_key, max_retries=0)
+
+
+def _is_transient(exc: Exception) -> bool:
+    """True for retryable API failures (503/429/5xx, timeouts, dropped conns)."""
+    if isinstance(exc, (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    return status in {408, 409, 429, 500, 502, 503, 504}
+
+
+def _call_llm_with_fallback(
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.1,
+    max_tokens: int = 8192,
+) -> tuple[str, str]:
+    """Call LLM with primary/fallback pattern.
+    
+    Returns:
+        tuple[str, str]: (response_content, provider_used)
+    """
+    import time
+    
+    last_exc: Exception | None = None
+    for attempt in range(len(_RETRY_BACKOFFS) + 1):
+        try:
+            client = _client(LLM_PRIMARY_BASE_URL, LLM_PRIMARY_API_KEY)
+            response = client.chat.completions.create(
+                model=LLM_PRIMARY_MODEL,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            return response.choices[0].message.content or "", "primary"
+        except Exception as exc:
+            if not _is_transient(exc):
+                raise
+            last_exc = exc
+            if attempt < len(_RETRY_BACKOFFS):
+                delay = _RETRY_BACKOFFS[attempt]
+                log.warning(
+                    "Primary LLM transient error (%s); retrying in %ds (retry %d/%d) ...",
+                    type(exc).__name__, delay, attempt + 1, len(_RETRY_BACKOFFS),
+                )
+                time.sleep(delay)
+    
+    log.warning(
+        "Primary LLM exhausted all retries (%s). Attempting fallback provider...",
+        type(last_exc).__name__,
+    )
+    
+    try:
+        client = _client(LLM_FALLBACK_BASE_URL, LLM_FALLBACK_API_KEY)
+        response = client.chat.completions.create(
+            model=LLM_FALLBACK_MODEL,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        log.info("Fallback LLM succeeded.")
+        return response.choices[0].message.content or "", "fallback"
+    except Exception as fallback_exc:
+        log.error(
+            "Fallback LLM also failed (%s). Both providers unavailable.",
+            type(fallback_exc).__name__,
+        )
+        raise RuntimeError(
+            f"Both LLM providers failed. Primary: {type(last_exc).__name__}, "
+            f"Fallback: {type(fallback_exc).__name__}"
+        ) from fallback_exc
 
 # Native Fabric cell/metadata markers
 _CELL_MARKER = "# CELL ********************"
@@ -320,8 +410,6 @@ def generate_notebook(
 
     Returns the full Fabric-formatted .py string on success, None on failure.
     """
-    client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
-
     # ── Ensure source schema is set ──────────────────────────────────────────
     source = plan.get("source", {})
     if "schema" not in source and "schema_name" not in source:
@@ -360,26 +448,25 @@ def generate_notebook(
     ]
 
     last_raw_output = ""
+    llm_provider_used = ""
 
     for attempt in range(1, MAX_RETRIES + 1):
-        log.info("Attempt %d/%d - calling %s ...", attempt, MAX_RETRIES, LLM_CODE_MODEL)
+        log.info("Attempt %d/%d - calling LLM ...", attempt, MAX_RETRIES)
 
         try:
-            response = client.chat.completions.create(
-                model=LLM_CODE_MODEL,
-                messages=messages,
+            raw, llm_provider_used = _call_llm_with_fallback(
+                messages,
                 temperature=0.1,
                 max_tokens=8192,
             )
+            log.info("  Received %d chars from LLM (provider: %s).", len(raw), llm_provider_used)
         except Exception as exc:
             log.error("  LLM API call failed: %s", exc)
             if attempt == MAX_RETRIES:
                 return None
             continue
 
-        raw = response.choices[0].message.content or ""
         last_raw_output = raw
-        log.info("  Received %d chars from LLM.", len(raw))
 
         # ── Extract raw code (strip markdown fences if present) ──────────────
         raw_code = _extract_python(raw)

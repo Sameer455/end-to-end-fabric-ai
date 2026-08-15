@@ -470,6 +470,139 @@ def print_report(report: ValidationReport) -> None:
     print()
 
 
+def format_report(report: ValidationReport) -> str:
+    """Return the same text print_report() would emit, as a string."""
+    lines: list[str] = []
+    w = lines.append
+    fails = sum(1 for i in report.issues if i.severity == "FAIL")
+    warns = sum(1 for i in report.issues if i.severity == "WARN")
+    reviews = len(report.review_items)
+
+    w("")
+    w("=" * 70)
+    w("  VALIDATION RESULT: " + ("PASS" if report.passed else "FAIL"))
+    w("=" * 70)
+    if not report.issues:
+        w("  All checks passed. No issues found.")
+    else:
+        w(f"  Issues: {len(report.issues)} total ({fails} FAIL, {warns} WARN)")
+        w("-" * 70)
+        for idx, issue in enumerate(report.issues, 1):
+            marker = "FAIL" if issue.severity == "FAIL" else "WARN"
+            w(f"  [{marker}] #{idx}  Check: {issue.check}")
+            w(f"           Field: {issue.field}")
+            w(f"           Reason: {issue.reason}")
+            w("")
+    if report.review_items:
+        w("=" * 70)
+        w("  !! REVIEW REQUIRED")
+        w("  The following items need explicit human sign-off before")
+        w("  running this pipeline. They do NOT affect PASS/FAIL status.")
+        w("=" * 70)
+        for idx, item in enumerate(report.review_items, 1):
+            w(f"  [REVIEW] #{idx}  Check: {item.check}")
+            w(f"              Field: {item.field}")
+            w(f"              Detail: {item.detail}")
+            w("")
+    w("=" * 70)
+    status = "PASS" if report.passed else "FAIL"
+    parts = [f"Result: {status}"]
+    if fails:
+        parts.append(f"{fails} failure(s)")
+    if warns:
+        parts.append(f"{warns} warning(s)")
+    if reviews:
+        parts.append(f"{reviews} review item(s)")
+    if not fails and not warns and not reviews:
+        parts.append("all clear")
+    w(f"  SUMMARY: {', '.join(parts)}")
+    w("=" * 70)
+    w("")
+    return "\n".join(lines)
+
+
+def validate_pipeline_plan(plan: dict) -> ValidationReport:
+    """Validate a pipeline_plan.json produced by transform_planner (new format)."""
+    report = ValidationReport()
+
+    for field_name in ("workspace_id", "sink_lakehouse_id"):
+        if not plan.get(field_name):
+            report.issues.append(Issue(
+                check="required_field", field=field_name,
+                reason=f"'{field_name}' is missing or empty.",
+            ))
+
+    tables = plan.get("tables", [])
+    if not tables:
+        report.issues.append(Issue(
+            check="tables_not_empty", field="tables",
+            reason="Plan has no tables.",
+        ))
+        return report
+
+    plan_text = json.dumps(plan)
+
+    for i, t in enumerate(tables):
+        label = f"tables[{i}] ({t.get('source_table', '?')})"
+
+        for f in ("source_table", "sink_table", "activity_type"):
+            if not t.get(f):
+                report.issues.append(Issue(
+                    check="required_table_field", field=f"{label}.{f}",
+                    reason=f"'{f}' is missing — run the planning step first.",
+                ))
+
+        activity = t.get("activity_type", "")
+        if activity not in ("COPY_DATA", "NOTEBOOK", "NEEDS_REVIEW", ""):
+            report.issues.append(Issue(
+                check="activity_type_valid", field=f"{label}.activity_type",
+                reason=f"Unknown activity_type '{activity}'.",
+            ))
+
+        # LLM was down during planning (not a schema error — flag as WARN, not FAIL)
+        if t.get("needs_review") and t.get("needs_review_reason") == "llm_api_unavailable":
+            report.review_items.append(ReviewItem(
+                check="llm_api_unavailable", field=label,
+                detail=(
+                    "LLM was unavailable during planning. Table fell back to COPY_DATA "
+                    "without model input. Verify intent is correct before proceeding."
+                ),
+            ))
+
+        # Column-mismatch or parse failure from planning
+        if activity == "NEEDS_REVIEW" and t.get("review_note"):
+            report.review_items.append(ReviewItem(
+                check="needs_review", field=label, detail=t["review_note"],
+            ))
+
+        # Sink == source + overwrite is destructive
+        if (t.get("source_table") == t.get("sink_table")
+                and t.get("source_schema") == t.get("sink_schema")
+                and t.get("write_mode", "overwrite") == "overwrite"):
+            report.issues.append(Issue(
+                check="sink_overwrites_source", field=f"{label}.sink_table",
+                reason=(
+                    f"Sink table equals source ('{t.get('sink_table')}') with "
+                    "overwrite mode — this will destroy source data."
+                ),
+                severity="WARN",
+            ))
+
+    # Secret scan across the whole document
+    for pattern_name, pattern in _SECRET_PATTERNS:
+        if pattern.search(plan_text):
+            matches = pattern.findall(plan_text)
+            report.issues.append(Issue(
+                check="no_secrets_in_plan", field="(whole document)",
+                reason=(
+                    f"Potential secret detected: pattern '{pattern_name}' "
+                    f"matched {len(matches)} time(s)."
+                ),
+            ))
+
+    return report
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
